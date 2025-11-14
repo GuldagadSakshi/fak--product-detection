@@ -1,0 +1,68 @@
+const supabase = require('../config/supabase');
+const { addProductToBlockchain, verifyProductOnBlockchain } = require('../blockchain/web3');
+const crypto = require('crypto');
+
+const generateProductId = () => `PROD-${Date.now()}-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+const generateBarcode = (productId) => crypto.createHash('sha256').update(productId).digest('hex').substring(0, 16).toUpperCase();
+
+const addProduct = async (req, res) => {
+  try {
+    const { name, company, batchNumber, manufactureDate, expiryDate } = req.body;
+    const manufacturerId = req.user.id;
+    if (!name || !company || !batchNumber || !manufactureDate || !expiryDate) return res.status(400).json({ error: 'All fields required' });
+    const productId = generateProductId();
+    const barcode = generateBarcode(productId);
+    let blockchainHash = '';
+    const blockchainResult = await addProductToBlockchain(productId, name, company, batchNumber, manufactureDate);
+    if (blockchainResult.success) blockchainHash = blockchainResult.transactionHash;
+    const { data: product, error } = await supabase.from('products').insert([{ product_id: productId, name, company, batch_number: batchNumber, manufacture_date: manufactureDate, expiry_date: expiryDate, barcode, blockchain_hash: blockchainHash, manufacturer_id: manufacturerId }]).select().single();
+    if (error) return res.status(500).json({ error: 'Failed to add product' });
+    res.status(201).json({ message: 'Product added successfully', product: { id: product.id, productId: product.product_id, name: product.name, company: product.company, batchNumber: product.batch_number, manufactureDate: product.manufacture_date, expiryDate: product.expiry_date, barcode: product.barcode, blockchainHash: product.blockchain_hash }, blockchainStatus: blockchainResult.success ? 'success' : 'failed' });
+  } catch (error) {
+    console.error('Add product error:', error);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+};
+
+const verifyProduct = async (req, res) => {
+  try {
+    const { productId } = req.params;
+    const { data: product, error } = await supabase.from('products').select('*, users:manufacturer_id(name, email, role)').eq('product_id', productId).maybeSingle();
+    if (error) return res.status(500).json({ error: 'Database error' });
+    if (!product) return res.json({ authentic: false, message: 'Product not found in registry', product: null });
+    let blockchainVerified = false;
+    if (product.blockchain_hash) {
+      const blockchainResult = await verifyProductOnBlockchain(productId);
+      if (blockchainResult.success && blockchainResult.product.exists) blockchainVerified = true;
+    }
+    res.json({ authentic: true, message: 'Product verified successfully', product: { productId: product.product_id, name: product.name, company: product.company, batchNumber: product.batch_number, manufactureDate: product.manufacture_date, expiryDate: product.expiry_date, barcode: product.barcode, manufacturer: product.users ? product.users.name : 'Unknown' }, blockchainVerified });
+  } catch (error) {
+    console.error('Verify product error:', error);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+};
+
+const verifyByBarcode = async (req, res) => {
+  try {
+    const { barcode } = req.params;
+    const { data: product, error } = await supabase.from('products').select('*, users:manufacturer_id(name, email, role)').eq('barcode', barcode).maybeSingle();
+    if (error) return res.status(500).json({ error: 'Database error' });
+    if (!product) return res.json({ authentic: false, message: 'Product not found', product: null });
+    res.json({ authentic: true, message: 'Product verified successfully', product: { productId: product.product_id, name: product.name, company: product.company, batchNumber: product.batch_number, manufacturer: product.users ? product.users.name : 'Unknown' } });
+  } catch (error) {
+    res.status(500).json({ error: 'Internal server error' });
+  }
+};
+
+const getProducts = async (req, res) => {
+  try {
+    const manufacturerId = req.user.id;
+    const { data: products, error } = await supabase.from('products').select('*').eq('manufacturer_id', manufacturerId).order('created_at', { ascending: false });
+    if (error) return res.status(500).json({ error: 'Failed to fetch products' });
+    res.json({ products: products.map(p => ({ id: p.id, productId: p.product_id, name: p.name, company: p.company, batchNumber: p.batch_number, manufactureDate: p.manufacture_date, expiryDate: p.expiry_date, barcode: p.barcode, blockchainHash: p.blockchain_hash, createdAt: p.created_at })) });
+  } catch (error) {
+    res.status(500).json({ error: 'Internal server error' });
+  }
+};
+
+module.exports = { addProduct, verifyProduct, verifyByBarcode, getProducts };
